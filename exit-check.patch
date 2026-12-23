@@ -131,6 +131,18 @@ index fb4d30b..6d0d440 100644
  		//
  		// Note that this is a little aggressive: this checks the exit code regardless the loop header is actually
  		// the loop. In other words, this checks even when no br/br_if/br_table instructions jumping to this loop
+diff --git a/internal/engine/interpreter/compiler_test.go b/internal/engine/interpreter/compiler_test.go
+index 68edd60..8797eab 100644
+--- a/internal/engine/interpreter/compiler_test.go
++++ b/internal/engine/interpreter/compiler_test.go
+@@ -3009,6 +3009,7 @@ func Test_ensureTermination(t *testing.T) {
+ 		{
+ 			ensureTermination: true,
+ 			exp: `.entrypoint
++	BuiltinFunctionCheckExitCode
+ 	ConstI32 0x0
+ 	Br .L2
+ .L2
 diff --git a/internal/engine/wazevo/call_engine.go b/internal/engine/wazevo/call_engine.go
 index 83140bb..5038bf3 100644
 --- a/internal/engine/wazevo/call_engine.go
