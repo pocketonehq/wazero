@@ -1,9 +1,9 @@
 diff --git a/exit_check_test.go b/exit_check_test.go
 new file mode 100644
-index 0000000..d4f4596
+index 0000000..0ce9784
 --- /dev/null
 +++ b/exit_check_test.go
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,100 @@
 +package wazero_test
 +
 +import (
@@ -36,7 +36,9 @@ index 0000000..d4f4596
 +	forever := func(body ...[]byte) []byte {
 +		return join([]byte{wasm.OpcodeLoop, 0x40}, join(body...), []byte{wasm.OpcodeBr, 0, wasm.OpcodeEnd})
 +	}
-+	misc := func(op wasm.OpcodeMisc, args ...byte) []byte { return append([]byte{wasm.OpcodeMiscPrefix, op}, args...) }
++	misc := func(op wasm.OpcodeMisc, args ...byte) []byte {
++		return append([]byte{wasm.OpcodeMiscPrefix, op}, args...)
++	}
 +	call := func(f byte) []byte { return []byte{wasm.OpcodeCall, f} }
 +	const half = 16 << 20 // half of the memory
 +	const sleep, run, recurse = 0, 1, 2
@@ -54,50 +56,81 @@ index 0000000..d4f4596
 +		{"recursion", join(i32(60), call(recurse))},
 +		{"loop around recursion", forever(i32(27), call(recurse))},
 +	} {
-+		t.Run(tc.name, func(t *testing.T) {
-+			bin := binaryencoding.EncodeModule(&wasm.Module{
-+				TypeSection:         []wasm.FunctionType{{}, {Params: []wasm.ValueType{wasm.ValueTypeI32}}},
-+				ImportSection:       []wasm.Import{{Module: "host", Name: "sleep", Type: wasm.ExternTypeFunc, DescFunc: 0}},
-+				FunctionSection:     []wasm.Index{0, 1},
-+				TableSection:        []wasm.Table{{Min: 1 << 20, Type: wasm.RefTypeFuncref}},
-+				MemorySection:       &wasm.Memory{Min: 2 * half >> 16, Cap: 2 * half >> 16, Max: 2 * half >> 16, IsMaxEncoded: true},
-+				ExportSection:       []wasm.Export{{Name: "run", Type: wasm.ExternTypeFunc, Index: run}},
-+				ImportFunctionCount: 1,
-+				CodeSection: []wasm.Code{
-+					{Body: append(tc.body, wasm.OpcodeEnd)},
-+					// recurse(n): if n != 0 { recurse(n-1); recurse(n-1) }, which takes 2^n calls and has no loop.
-+					{Body: join(
-+						[]byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeIf, 0x40},
-+						[]byte{wasm.OpcodeLocalGet, 0}, i32(1), []byte{wasm.OpcodeI32Sub}, call(recurse),
-+						[]byte{wasm.OpcodeLocalGet, 0}, i32(1), []byte{wasm.OpcodeI32Sub}, call(recurse),
-+						[]byte{wasm.OpcodeEnd, wasm.OpcodeEnd},
-+					)},
-+				},
++		for engine, config := range map[string]wazero.RuntimeConfig{
++			"compiler": wazero.NewRuntimeConfigCompiler(), "interpreter": wazero.NewRuntimeConfigInterpreter(),
++		} {
++			t.Run(tc.name+"/"+engine, func(t *testing.T) {
++				bin := binaryencoding.EncodeModule(&wasm.Module{
++					TypeSection:         []wasm.FunctionType{{}, {Params: []wasm.ValueType{wasm.ValueTypeI32}}},
++					ImportSection:       []wasm.Import{{Module: "host", Name: "sleep", Type: wasm.ExternTypeFunc, DescFunc: 0}},
++					FunctionSection:     []wasm.Index{0, 1},
++					TableSection:        []wasm.Table{{Min: 1 << 20, Type: wasm.RefTypeFuncref}},
++					MemorySection:       &wasm.Memory{Min: 2 * half >> 16, Cap: 2 * half >> 16, Max: 2 * half >> 16, IsMaxEncoded: true},
++					ExportSection:       []wasm.Export{{Name: "run", Type: wasm.ExternTypeFunc, Index: run}},
++					ImportFunctionCount: 1,
++					CodeSection: []wasm.Code{
++						{Body: append(tc.body, wasm.OpcodeEnd)},
++						// recurse(n): if n != 0 { recurse(n-1); recurse(n-1) }, which takes 2^n calls and has no loop.
++						{Body: join(
++							[]byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeIf, 0x40},
++							[]byte{wasm.OpcodeLocalGet, 0}, i32(1), []byte{wasm.OpcodeI32Sub}, call(recurse),
++							[]byte{wasm.OpcodeLocalGet, 0}, i32(1), []byte{wasm.OpcodeI32Sub}, call(recurse),
++							[]byte{wasm.OpcodeEnd, wasm.OpcodeEnd},
++						)},
++					},
++				})
++
++				if engine == "compiler" && !platform.CompilerSupported() {
++					t.Skip()
++				}
++				ctx := context.Background()
++				r := wazero.NewRuntimeWithConfig(ctx, config.WithCloseOnContextDone(true))
++				defer r.Close(ctx)
++				_, err := r.NewHostModuleBuilder("host").NewFunctionBuilder().
++					WithFunc(func() { time.Sleep(10 * time.Millisecond) }).Export("sleep").Instantiate(ctx)
++				require.NoError(t, err)
++				m, err := r.Instantiate(ctx, bin)
++				require.NoError(t, err)
++
++				ctx, cancel := context.WithTimeout(ctx, limit)
++				defer cancel()
++				start := time.Now()
++				_, err = m.ExportedFunction("run").Call(ctx)
++				took := time.Since(start)
++				require.Equal(t, sys.NewExitError(sys.ExitCodeDeadlineExceeded), err)
++				t.Logf("stopped %v after its limit", took-limit)
++				require.True(t, took < limit+500*time.Millisecond, "took %v", took)
 +			})
-+
-+			if !platform.CompilerSupported() {
-+				t.Skip("this is about compiled code")
-+			}
-+			ctx := context.Background()
-+			r := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigCompiler().WithCloseOnContextDone(true))
-+			defer r.Close(ctx)
-+			_, err := r.NewHostModuleBuilder("host").NewFunctionBuilder().
-+				WithFunc(func() { time.Sleep(10 * time.Millisecond) }).Export("sleep").Instantiate(ctx)
-+			require.NoError(t, err)
-+			m, err := r.Instantiate(ctx, bin)
-+			require.NoError(t, err)
-+
-+			ctx, cancel := context.WithTimeout(ctx, limit)
-+			defer cancel()
-+			start := time.Now()
-+			_, err = m.ExportedFunction("run").Call(ctx)
-+			took := time.Since(start)
-+			require.Equal(t, sys.NewExitError(sys.ExitCodeDeadlineExceeded), err)
-+			t.Logf("stopped %v after its limit", took-limit)
-+			require.True(t, took < limit+500*time.Millisecond, "took %v", took)
-+		})
++		}
 +	}
 +}
+diff --git a/internal/engine/interpreter/compiler.go b/internal/engine/interpreter/compiler.go
+index fb4d30b..6d0d440 100644
+--- a/internal/engine/interpreter/compiler.go
++++ b/internal/engine/interpreter/compiler.go
+@@ -397,6 +397,11 @@ func (c *compiler) compile(sig *wasm.FunctionType, body []byte, localTypes []was
+ 		kind:      controlFrameKindFunction,
+ 	})
+ 
++	// Functions can call each other forever without a loop, so check the exit code here as well as on loop headers.
++	if c.ensureTermination {
++		c.emit(newOperationBuiltinFunctionCheckExitCode())
++	}
++
+ 	// Now, enter the function body.
+ 	for !c.controlFrames.empty() && c.pc < uint64(len(c.body)) {
+ 		if err := c.handleInstruction(); err != nil {
+@@ -506,8 +511,8 @@ operatorSwitch:
+ 		c.emit(newOperationBr(loopLabel))
+ 		c.emit(newOperationLabel(loopLabel))
+ 
+-		// Insert the exit code check on the loop header, which is the only necessary point in the function body
+-		// to prevent infinite loop.
++		// Insert the exit code check on the loop header, which with the one at the function's start is
++		// enough to stop code that never ends.
+ 		//
+ 		// Note that this is a little aggressive: this checks the exit code regardless the loop header is actually
+ 		// the loop. In other words, this checks even when no br/br_if/br_table instructions jumping to this loop
 diff --git a/internal/engine/wazevo/call_engine.go b/internal/engine/wazevo/call_engine.go
 index 83140bb..5038bf3 100644
 --- a/internal/engine/wazevo/call_engine.go

@@ -21,6 +21,9 @@ The patch counts work instead, and asks once every 1,000 units:
 
 A module that never ends still stops within a few milliseconds of its limit.
 
+wazero's interpreter keeps asking on every loop pass, and with the patch on every function call too. PocketOne uses it to
+read what a module says about itself.
+
 There is no setting for this in wazero, and a Go `replace` works only in the main module, so apps that import PocketOne
 wouldn't get a patched version under the original name. When wazero has a change like it, PocketOne can go back to
 `github.com/tetratelabs/wazero` and this repo can be archived.

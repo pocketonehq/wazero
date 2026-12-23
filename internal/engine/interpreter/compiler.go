@@ -399,6 +399,11 @@ func (c *compiler) compile(sig *wasm.FunctionType, body []byte, localTypes []was
 		kind:      controlFrameKindFunction,
 	})
 
+	// Functions can call each other forever without a loop, so check the exit code here as well as on loop headers.
+	if c.ensureTermination {
+		c.emit(newOperationBuiltinFunctionCheckExitCode())
+	}
+
 	// Now, enter the function body.
 	for !c.controlFrames.empty() && c.pc < uint64(len(c.body)) {
 		if err := c.handleInstruction(); err != nil {
@@ -508,8 +513,8 @@ operatorSwitch:
 		c.emit(newOperationBr(loopLabel))
 		c.emit(newOperationLabel(loopLabel))
 
-		// Insert the exit code check on the loop header, which is the only necessary point in the function body
-		// to prevent infinite loop.
+		// Insert the exit code check on the loop header, which with the one at the function's start is
+		// enough to stop code that never ends.
 		//
 		// Note that this is a little aggressive: this checks the exit code regardless the loop header is actually
 		// the loop. In other words, this checks even when no br/br_if/br_table instructions jumping to this loop
