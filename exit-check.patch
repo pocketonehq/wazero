@@ -1,0 +1,369 @@
+diff --git a/exit_check_test.go b/exit_check_test.go
+new file mode 100644
+index 0000000..d4f4596
+--- /dev/null
++++ b/exit_check_test.go
+@@ -0,0 +1,94 @@
++package wazero_test
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/tetratelabs/wazero"
++	"github.com/tetratelabs/wazero/internal/leb128"
++	"github.com/tetratelabs/wazero/internal/platform"
++	"github.com/tetratelabs/wazero/internal/testing/binaryencoding"
++	"github.com/tetratelabs/wazero/internal/testing/require"
++	"github.com/tetratelabs/wazero/internal/wasm"
++	"github.com/tetratelabs/wazero/sys"
++)
++
++// TestWithCloseOnContextDone_stops runs modules that never finish on their own, each spending its time in another kind
++// of work, and requires all of them to stop soon after their context ends: compiled code checks for that only once in
++// a while, and must not let slow work go by uncounted.
++func TestWithCloseOnContextDone_stops(t *testing.T) {
++	const limit = 50 * time.Millisecond
++
++	i32 := func(v int32) []byte { return append([]byte{wasm.OpcodeI32Const}, leb128.EncodeInt32(v)...) }
++	join := func(parts ...[]byte) (out []byte) {
++		for _, p := range parts {
++			out = append(out, p...)
++		}
++		return out
++	}
++	forever := func(body ...[]byte) []byte {
++		return join([]byte{wasm.OpcodeLoop, 0x40}, join(body...), []byte{wasm.OpcodeBr, 0, wasm.OpcodeEnd})
++	}
++	misc := func(op wasm.OpcodeMisc, args ...byte) []byte { return append([]byte{wasm.OpcodeMiscPrefix, op}, args...) }
++	call := func(f byte) []byte { return []byte{wasm.OpcodeCall, f} }
++	const half = 16 << 20 // half of the memory
++	const sleep, run, recurse = 0, 1, 2
++
++	for _, tc := range []struct {
++		name string
++		body []byte
++	}{
++		{"loop", forever()},
++		{"nested loops", join([]byte{wasm.OpcodeLoop, 0x40, wasm.OpcodeLoop, 0x40, wasm.OpcodeBr, 1, wasm.OpcodeEnd, wasm.OpcodeEnd})},
++		{"host function that sleeps", forever(call(sleep))},
++		{"memory.copy", forever(i32(half), i32(0), i32(half), misc(wasm.OpcodeMiscMemoryCopy, 0, 0))},
++		{"memory.fill", forever(i32(0), i32(1), i32(2*half), misc(wasm.OpcodeMiscMemoryFill, 0))},
++		{"table.fill", forever(i32(0), []byte{wasm.OpcodeRefNull, wasm.RefTypeFuncref.Kind()}, i32(1<<20), misc(wasm.OpcodeMiscTableFill, 0))},
++		{"recursion", join(i32(60), call(recurse))},
++		{"loop around recursion", forever(i32(27), call(recurse))},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			bin := binaryencoding.EncodeModule(&wasm.Module{
++				TypeSection:         []wasm.FunctionType{{}, {Params: []wasm.ValueType{wasm.ValueTypeI32}}},
++				ImportSection:       []wasm.Import{{Module: "host", Name: "sleep", Type: wasm.ExternTypeFunc, DescFunc: 0}},
++				FunctionSection:     []wasm.Index{0, 1},
++				TableSection:        []wasm.Table{{Min: 1 << 20, Type: wasm.RefTypeFuncref}},
++				MemorySection:       &wasm.Memory{Min: 2 * half >> 16, Cap: 2 * half >> 16, Max: 2 * half >> 16, IsMaxEncoded: true},
++				ExportSection:       []wasm.Export{{Name: "run", Type: wasm.ExternTypeFunc, Index: run}},
++				ImportFunctionCount: 1,
++				CodeSection: []wasm.Code{
++					{Body: append(tc.body, wasm.OpcodeEnd)},
++					// recurse(n): if n != 0 { recurse(n-1); recurse(n-1) }, which takes 2^n calls and has no loop.
++					{Body: join(
++						[]byte{wasm.OpcodeLocalGet, 0, wasm.OpcodeIf, 0x40},
++						[]byte{wasm.OpcodeLocalGet, 0}, i32(1), []byte{wasm.OpcodeI32Sub}, call(recurse),
++						[]byte{wasm.OpcodeLocalGet, 0}, i32(1), []byte{wasm.OpcodeI32Sub}, call(recurse),
++						[]byte{wasm.OpcodeEnd, wasm.OpcodeEnd},
++					)},
++				},
++			})
++
++			if !platform.CompilerSupported() {
++				t.Skip("this is about compiled code")
++			}
++			ctx := context.Background()
++			r := wazero.NewRuntimeWithConfig(ctx, wazero.NewRuntimeConfigCompiler().WithCloseOnContextDone(true))
++			defer r.Close(ctx)
++			_, err := r.NewHostModuleBuilder("host").NewFunctionBuilder().
++				WithFunc(func() { time.Sleep(10 * time.Millisecond) }).Export("sleep").Instantiate(ctx)
++			require.NoError(t, err)
++			m, err := r.Instantiate(ctx, bin)
++			require.NoError(t, err)
++
++			ctx, cancel := context.WithTimeout(ctx, limit)
++			defer cancel()
++			start := time.Now()
++			_, err = m.ExportedFunction("run").Call(ctx)
++			took := time.Since(start)
++			require.Equal(t, sys.NewExitError(sys.ExitCodeDeadlineExceeded), err)
++			t.Logf("stopped %v after its limit", took-limit)
++			require.True(t, took < limit+500*time.Millisecond, "took %v", took)
++		})
++	}
++}
+diff --git a/internal/engine/wazevo/call_engine.go b/internal/engine/wazevo/call_engine.go
+index 83140bb..5038bf3 100644
+--- a/internal/engine/wazevo/call_engine.go
++++ b/internal/engine/wazevo/call_engine.go
+@@ -136,6 +136,9 @@ type (
+ 		// when an exception is caught. Compiled code loads this from execCtx
+ 		// after the trampoline call to decide which handler to dispatch to.
+ 		caughtExceptionClauseIdx int64
++		// workUntilExitCheck is the work (loop iterations, function calls, bulk copies) left until compiled code next
++		// calls checkModuleExitCode. At zero, the next loop iteration or function call checks.
++		workUntilExitCheck int64
+ 	}
+ )
+ 
+@@ -333,6 +336,11 @@ func (c *callEngine) callWithStack(ctx context.Context, paramResultStack []uint6
+ 	}
+ 	entrypoint(c.preambleExecutable, c.executable, c.execCtxPtr, c.parent.opaquePtr, paramResultPtr, c.stackTop)
+ 	for {
++		if c.execCtx.exitCode != wazevoapi.ExitCodeCheckModuleExitCode {
++			// What Go does for the module can take any time (a host function that sleeps, for example), so compiled code
++			// checks again soon after it.
++			c.execCtx.workUntilExitCheck = 0
++		}
+ 		switch ec := c.execCtx.exitCode; ec & wazevoapi.ExitCodeMask {
+ 		case wazevoapi.ExitCodeOK:
+ 			return nil
+diff --git a/internal/engine/wazevo/frontend/frontend_test.go b/internal/engine/wazevo/frontend/frontend_test.go
+index 7921db5..dfcc4c3 100644
+--- a/internal/engine/wazevo/frontend/frontend_test.go
++++ b/internal/engine/wazevo/frontend/frontend_test.go
+@@ -257,26 +257,96 @@ signatures:
+ 	sig2: i64_v
+ 
+ blk0: (exec_ctx:i64, module_ctx:i64)
+-	Jump blk1
++	v2:i64 = Iconst_64 0x1
++	v3:i64 = Load exec_ctx, 0x4d8
++	v4:i64 = Isub v3, v2
++	Store v4, exec_ctx, 0x4d8
++	v5:i64 = Iconst_64 0x0
++	v6:i32 = Icmp lt_s, v4, v5
++	Brnz v6, blk1
++	Jump blk2
+ 
+-blk1: () <-- (blk0,blk1)
+-	v2:i64 = Load exec_ctx, 0x58
+-	CallIndirect v2:sig2, exec_ctx
+-	Jump blk1
++blk1: () <-- (blk0)
++	v7:i64 = Iconst_64 0x3e8
++	Store v7, exec_ctx, 0x4d8
++	v8:i64 = Load exec_ctx, 0x58
++	CallIndirect v8:sig2, exec_ctx
++	Jump blk2
+ 
+-blk2: ()
++blk2: () <-- (blk0,blk1)
++	Jump blk3
++
++blk3: () <-- (blk2,blk6)
++	v9:i64 = Iconst_64 0x1
++	v10:i64 = Load exec_ctx, 0x4d8
++	v11:i64 = Isub v10, v9
++	Store v11, exec_ctx, 0x4d8
++	v12:i64 = Iconst_64 0x0
++	v13:i32 = Icmp lt_s, v11, v12
++	Brnz v13, blk5
++	Jump blk6
++
++blk4: ()
++
++blk5: () <-- (blk3)
++	v14:i64 = Iconst_64 0x3e8
++	Store v14, exec_ctx, 0x4d8
++	v15:i64 = Load exec_ctx, 0x58
++	CallIndirect v15:sig2, exec_ctx
++	Jump blk6
++
++blk6: () <-- (blk3,blk5)
++	Jump blk3
+ `,
+ 			expAfterPasses: `
+ signatures:
+ 	sig2: i64_v
+ 
+ blk0: (exec_ctx:i64, module_ctx:i64)
++	v2:i64 = Iconst_64 0x1
++	v3:i64 = Load exec_ctx, 0x4d8
++	v4:i64 = Isub v3, v2
++	Store v4, exec_ctx, 0x4d8
++	v5:i64 = Iconst_64 0x0
++	v6:i32 = Icmp lt_s, v4, v5
++	Brz v6, blk7
+ 	Jump fallthrough
+ 
+-blk1: () <-- (blk0,blk1)
+-	v2:i64 = Load exec_ctx, 0x58
+-	CallIndirect v2:sig2, exec_ctx
+-	Jump blk1
++blk1: () <-- (blk0)
++	v7:i64 = Iconst_64 0x3e8
++	Store v7, exec_ctx, 0x4d8
++	v8:i64 = Load exec_ctx, 0x58
++	CallIndirect v8:sig2, exec_ctx
++	Jump blk2
++
++blk7: () <-- (blk0)
++	Jump fallthrough
++
++blk2: () <-- (blk7,blk1)
++	Jump fallthrough
++
++blk3: () <-- (blk2,blk6)
++	v9:i64 = Iconst_64 0x1
++	v10:i64 = Load exec_ctx, 0x4d8
++	v11:i64 = Isub v10, v9
++	Store v11, exec_ctx, 0x4d8
++	v12:i64 = Iconst_64 0x0
++	v13:i32 = Icmp lt_s, v11, v12
++	Brz v13, blk8
++	Jump fallthrough
++
++blk5: () <-- (blk3)
++	v14:i64 = Iconst_64 0x3e8
++	Store v14, exec_ctx, 0x4d8
++	v15:i64 = Load exec_ctx, 0x58
++	CallIndirect v15:sig2, exec_ctx
++	Jump blk6
++
++blk8: () <-- (blk3)
++	Jump fallthrough
++
++blk6: () <-- (blk8,blk5)
++	Jump blk3
+ `,
+ 		},
+ 		{
+diff --git a/internal/engine/wazevo/frontend/lower.go b/internal/engine/wazevo/frontend/lower.go
+index 402ddcb..a52e12e 100644
+--- a/internal/engine/wazevo/frontend/lower.go
++++ b/internal/engine/wazevo/frontend/lower.go
+@@ -14,6 +14,14 @@ import (
+ 	"github.com/tetratelabs/wazero/internal/wasm"
+ )
+ 
++const (
++	// workPerExitCheck is how much work runs between two checks of whether the module was closed. A loop iteration and
++	// a function call each count as one, and a bulk copy counts one per bulkBytesPerWork bytes.
++	workPerExitCheck = 1000
++	// bulkBytesPerWorkLog2 is log2 of the bytes a bulk memory or table operation copies per unit of work.
++	bulkBytesPerWorkLog2 = 10
++)
++
+ type (
+ 	// loweringState is used to keep the state of lowering.
+ 	loweringState struct {
+@@ -154,6 +162,10 @@ func (c *Compiler) lowerBody(entryBlk ssa.BasicBlock) {
+ 		c.callListenerBefore()
+ 	}
+ 
++	if c.ensureTermination {
++		c.insertExitCheck()
++	}
++
+ 	// Pushes the empty control frame which corresponds to the function return.
+ 	c.loweringState.ctrlPush(controlFrame{
+ 		kind:           controlFrameKindFunction,
+@@ -1353,16 +1365,7 @@ func (c *Compiler) lowerCurrentOpcode() {
+ 		c.switchTo(originalLen, loopHeader)
+ 
+ 		if c.ensureTermination {
+-			checkModuleExitCodePtr := builder.AllocateInstruction().
+-				AsLoad(c.execCtxPtrValue,
+-					wazevoapi.ExecutionContextOffsetCheckModuleExitCodeTrampolineAddress.U32(),
+-					ssa.TypeI64,
+-				).Insert(builder).Return()
+-
+-			args := c.allocateVarLengthValues(1, c.execCtxPtrValue)
+-			builder.AllocateInstruction().
+-				AsCallIndirect(checkModuleExitCodePtr, &c.checkModuleExitCodeSig, args).
+-				Insert(builder)
++			c.insertExitCheck()
+ 		}
+ 	case wasm.OpcodeIf:
+ 		bt := c.readBlockType()
+@@ -4327,6 +4330,49 @@ func (c *Compiler) memAlignmentCheck(addr ssa.Value, operationSizeInBytes uint64
+ 	builder.AllocateInstruction().AsExitIfTrueWithCode(c.execCtxPtrValue, cmp, wazevoapi.ExitCodeUnalignedAtomic).Insert(builder)
+ }
+ 
++// insertExitCheck counts one unit of work and, when the work until the next check is used up, exits to Go to check
++// whether the module was closed. Exiting native code costs far more than a short loop's own work, so it isn't done every
++// time. Go resets the count to zero after anything else it runs for the module, so the time spent there counts too.
++func (c *Compiler) insertExitCheck() {
++	builder := c.ssaBuilder
++	checkBlk, bodyBlk := builder.AllocateBasicBlock(), builder.AllocateBasicBlock()
++	offset := wazevoapi.ExecutionContextOffsetWorkUntilExitCheck.U32()
++
++	one := builder.AllocateInstruction().AsIconst64(1).Insert(builder).Return()
++	left := c.countWork(one)
++	zero := builder.AllocateInstruction().AsIconst64(0).Insert(builder).Return()
++	due := builder.AllocateInstruction().AsIcmp(left, zero, ssa.IntegerCmpCondSignedLessThan).Insert(builder).Return()
++	builder.AllocateInstruction().AsBrnz(due, ssa.ValuesNil, checkBlk).Insert(builder)
++	c.insertJumpToBlock(ssa.ValuesNil, bodyBlk)
++	builder.Seal(checkBlk)
++
++	builder.SetCurrentBlock(checkBlk)
++	reset := builder.AllocateInstruction().AsIconst64(workPerExitCheck).Insert(builder).Return()
++	builder.AllocateInstruction().AsStore(ssa.OpcodeStore, reset, c.execCtxPtrValue, offset).Insert(builder)
++	checkModuleExitCodePtr := builder.AllocateInstruction().
++		AsLoad(c.execCtxPtrValue,
++			wazevoapi.ExecutionContextOffsetCheckModuleExitCodeTrampolineAddress.U32(),
++			ssa.TypeI64,
++		).Insert(builder).Return()
++	args := c.allocateVarLengthValues(1, c.execCtxPtrValue)
++	builder.AllocateInstruction().
++		AsCallIndirect(checkModuleExitCodePtr, &c.checkModuleExitCodeSig, args).
++		Insert(builder)
++	c.insertJumpToBlock(ssa.ValuesNil, bodyBlk)
++	builder.Seal(bodyBlk)
++	builder.SetCurrentBlock(bodyBlk)
++}
++
++// countWork takes work (i64) off the work until the next exit check, and returns what is left.
++func (c *Compiler) countWork(work ssa.Value) ssa.Value {
++	builder := c.ssaBuilder
++	offset := wazevoapi.ExecutionContextOffsetWorkUntilExitCheck.U32()
++	left := builder.AllocateInstruction().AsLoad(c.execCtxPtrValue, offset, ssa.TypeI64).Insert(builder).Return()
++	left = builder.AllocateInstruction().AsIsub(left, work).Insert(builder).Return()
++	builder.AllocateInstruction().AsStore(ssa.OpcodeStore, left, c.execCtxPtrValue, offset).Insert(builder)
++	return left
++}
++
+ func (c *Compiler) callMemmove(dst, src, size ssa.Value) {
+ 	args := c.allocateVarLengthValues(3, dst, src, size)
+ 	if size.Type() != ssa.TypeI64 {
+@@ -4334,6 +4380,10 @@ func (c *Compiler) callMemmove(dst, src, size ssa.Value) {
+ 	}
+ 
+ 	builder := c.ssaBuilder
++	if c.ensureTermination {
++		shift := builder.AllocateInstruction().AsIconst64(bulkBytesPerWorkLog2).Insert(builder).Return()
++		c.countWork(builder.AllocateInstruction().AsUshr(size, shift).Insert(builder).Return())
++	}
+ 	memmovePtr := builder.AllocateInstruction().
+ 		AsLoad(c.execCtxPtrValue,
+ 			wazevoapi.ExecutionContextOffsetMemmoveAddress.U32(),
+diff --git a/internal/engine/wazevo/wazevo_test.go b/internal/engine/wazevo/wazevo_test.go
+index 6242b3b..0211e97 100644
+--- a/internal/engine/wazevo/wazevo_test.go
++++ b/internal/engine/wazevo/wazevo_test.go
+@@ -80,4 +80,5 @@ func Test_ExecutionContextOffsets(t *testing.T) {
+ 	require.Equal(t, wazevoapi.Offset(unsafe.Offsetof(execCtx.exceptionPtr)), wazevoapi.ExecutionContextOffsetExceptionPtr)
+ 	require.Equal(t, wazevoapi.Offset(unsafe.Offsetof(execCtx.exceptionParamsPtr)), wazevoapi.ExecutionContextOffsetExceptionParamsPtr)
+ 	require.Equal(t, wazevoapi.Offset(unsafe.Offsetof(execCtx.caughtExceptionClauseIdx)), wazevoapi.ExecutionContextOffsetCaughtExceptionClauseIdx)
++	require.Equal(t, wazevoapi.Offset(unsafe.Offsetof(execCtx.workUntilExitCheck)), wazevoapi.ExecutionContextOffsetWorkUntilExitCheck)
+ }
+diff --git a/internal/engine/wazevo/wazevoapi/offsetdata.go b/internal/engine/wazevo/wazevoapi/offsetdata.go
+index 854365f..c00f633 100644
+--- a/internal/engine/wazevo/wazevoapi/offsetdata.go
++++ b/internal/engine/wazevo/wazevoapi/offsetdata.go
+@@ -70,6 +70,8 @@ const (
+ 	// ExecutionContextOffsetCaughtExceptionClauseIdx is the matched catch clause index
+ 	// written by handleException and read by compiled handler dispatch code.
+ 	ExecutionContextOffsetCaughtExceptionClauseIdx Offset = 1232
++	// ExecutionContextOffsetWorkUntilExitCheck is an offset of `workUntilExitCheck` field in wazevo.executionContext
++	ExecutionContextOffsetWorkUntilExitCheck Offset = 1240
+ )
+ 
+ // ModuleContextOffsetData allows the compilers to get the information about offsets to the fields of wazevo.moduleContextOpaque,

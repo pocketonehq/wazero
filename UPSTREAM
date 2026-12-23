@@ -1,0 +1,3 @@
+Copied by copy.go, with the package paths changed and exit-check.patch applied:
+
+github.com/tetratelabs/wazero v1.12.0 -> pocketone.dev/wazero
