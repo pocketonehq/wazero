@@ -701,7 +701,9 @@ func (c *callEngine) callerModuleInstance() *wasm.ModuleInstance {
 	return moduleInstanceFromOpaquePtr(c.execCtx.callerModuleContextPtr)
 }
 
-const callStackCeiling = uintptr(50000000) // in uint64 (8 bytes) == 400000000 bytes in total == 400mb.
+// callStackCeiling is how large a call's stack may grow, in bytes. It is Go memory, which nothing counts toward a module's
+// memory limit, so it is kept small: 4 MB, four times what V8 gives.
+const callStackCeiling = uintptr(4 << 20)
 
 func (c *callEngine) growStackWithGuarded() (newSP uintptr, newFP uintptr, err error) {
 	if wazevoapi.StackGuardCheckEnabled {
@@ -720,12 +722,13 @@ func (c *callEngine) growStackWithGuarded() (newSP uintptr, newFP uintptr, err e
 // growStack grows the stack, and returns the new stack pointer.
 func (c *callEngine) growStack() (newSP, newFP uintptr, err error) {
 	currentLen := uintptr(len(c.stack))
-	if callStackCeiling < currentLen {
+	needed := currentLen + c.execCtx.stackGrowRequiredSize + 16 // Stack might be aligned to 16 bytes, so add 16 bytes just in case.
+	if callStackCeiling < needed {
 		err = wasmruntime.ErrRuntimeStackOverflow
 		return
 	}
 
-	newLen := 2*currentLen + c.execCtx.stackGrowRequiredSize + 16 // Stack might be aligned to 16 bytes, so add 16 bytes just in case.
+	newLen := min(needed+currentLen, callStackCeiling)
 	newSP, newFP, c.stackTop, c.stack = c.cloneStack(newLen)
 	c.execCtx.stackBottomPtr = &c.stack[0]
 	return

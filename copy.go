@@ -1,12 +1,12 @@
 //go:build ignore
 
-// Copies wazero into this module, applying our patch and changing the package paths.
+// Copies wazero into this module, applying our patches and changing the package paths.
 //
 //	go run copy.go          write the copy
 //	go run copy.go -check   fail if the copy differs from what this script writes
-//	go run copy.go -test    run wazero's own tests, and the patch's, on the patched upstream source
+//	go run copy.go -test    run wazero's own tests, and the patches', on the patched upstream source
 //
-// To upgrade: change version below, run it, fix the patch if it no longer applies, then run -test and go test.
+// To upgrade: change version below, run it, fix a patch that no longer applies, then run -test and go test.
 package main
 
 import (
@@ -27,8 +27,10 @@ const (
 	upstream = "github.com/tetratelabs/wazero"
 	version  = "v1.12.0"
 	module   = "pocketone.dev/wazero"
-	patch    = "exit-check.patch"
 )
+
+// Applied in this order.
+var patches = []string{"exit-check.patch", "stack-limit.patch"}
 
 // The packages PocketOne uses. The packages they import come along.
 var packages = []string{".", "./api", "./sys", "./imports/wasi_snapshot_preview1"}
@@ -42,8 +44,8 @@ var ours = map[string]bool{"copy.go": true, "wazero_test.go": true}
 // Copied besides the code.
 var notices = []string{"LICENSE", "NOTICE"}
 
-// Upstream tests that exercise what the patch changes. One integration test is left out: it fails on this wazero
-// release without the patch too.
+// Upstream tests that exercise what the patches change. One integration test is left out: it fails on this wazero
+// release without the patches too.
 var tests = [][]string{
 	{".", "./internal/engine/...", "./imports/wasi_snapshot_preview1", "./internal/integration_test/spectest/..."},
 	{"-skip", "/before_listener_stack_iterator_offsets$", "./internal/integration_test/engine", "./internal/integration_test/filecache"},
@@ -116,7 +118,7 @@ func run(check, test bool) error {
 	return nil
 }
 
-// patched downloads the upstream release (Go verifies it) and returns a copy of it with our patch applied.
+// patched downloads the upstream release (Go verifies it) and returns a copy of it with our patches applied.
 func patched(tmp string) (string, error) {
 	out, err := goCmd(tmp, nil, "mod", "download", "-json", upstream+"@"+version)
 	if err != nil {
@@ -144,16 +146,18 @@ func patched(tmp string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	abs, err := filepath.Abs(patch)
-	if err != nil {
-		return "", err
-	}
-	cmd := exec.Command("git", "apply", "--whitespace=nowarn", abs)
-	cmd.Dir, cmd.Stderr = src, os.Stderr
-	// Not in a repo of its own, git would look for one above it and apply nothing.
-	cmd.Env = append(os.Environ(), "GIT_CEILING_DIRECTORIES="+tmp)
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("%s doesn't apply to %s %s: %w", patch, upstream, version, err)
+	for _, patch := range patches {
+		abs, err := filepath.Abs(patch)
+		if err != nil {
+			return "", err
+		}
+		cmd := exec.Command("git", "apply", "--whitespace=nowarn", abs)
+		cmd.Dir, cmd.Stderr = src, os.Stderr
+		// Not in a repo of its own, git would look for one above it and apply nothing.
+		cmd.Env = append(os.Environ(), "GIT_CEILING_DIRECTORIES="+tmp)
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("%s doesn't apply to %s %s: %w", patch, upstream, version, err)
+		}
 	}
 	return src, nil
 }
@@ -206,7 +210,7 @@ func collect(src string) (map[string][]byte, error) {
 		}
 		files[name] = b
 	}
-	files["UPSTREAM"] = fmt.Appendf(nil, "Copied by copy.go, with the package paths changed and %s applied:\n\n%s %s -> %s\n", patch, upstream, version, module)
+	files["UPSTREAM"] = fmt.Appendf(nil, "Copied by copy.go, with the package paths changed and %s applied:\n\n%s %s -> %s\n", strings.Join(patches, " and "), upstream, version, module)
 	return files, nil
 }
 
@@ -243,20 +247,20 @@ func compare(files map[string][]byte, have []string) error {
 	bad := 0
 	for _, name := range have {
 		if _, ok := files[name]; !ok {
-			fmt.Println("not from upstream or the patch:", name)
+			fmt.Println("not from upstream or the patches:", name)
 			bad++
 		}
 	}
 	for name, want := range files {
 		if got, err := os.ReadFile(name); err != nil || !bytes.Equal(got, want) {
-			fmt.Println("differs from upstream plus the patch:", name)
+			fmt.Println("differs from upstream plus the patches:", name)
 			bad++
 		}
 	}
 	if bad > 0 {
-		return fmt.Errorf("%d files differ; change %s, not the copy, then run go run copy.go", bad, patch)
+		return fmt.Errorf("%d files differ; change a patch, not the copy, then run go run copy.go", bad)
 	}
-	fmt.Printf("all %d files match upstream plus the patch\n", len(files))
+	fmt.Printf("all %d files match upstream plus the patches\n", len(files))
 	return nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -22,7 +23,7 @@ func module(body ...byte) []byte {
 	return append(append(code, body...), 0x0b)
 }
 
-// TestRun runs compiled code, compiled and then from the cache folder. Upstream's own tests, and the patch's, run with
+// TestRun runs compiled code, compiled and then from the cache folder. Upstream's own tests, and the patches', run with
 // go run copy.go -test; these check that the renamed copy works on each platform.
 func TestRun(t *testing.T) {
 	ctx, dir := context.Background(), t.TempDir()
@@ -67,5 +68,28 @@ func TestStops(t *testing.T) {
 		}
 		cancel()
 		rt.Close(context.Background())
+	}
+}
+
+// TestStackLimit: a function that calls itself without end overflows a small stack, and leaves a working module.
+func TestStackLimit(t *testing.T) {
+	ctx := context.Background()
+	rt := wazero.NewRuntime(ctx)
+	defer rt.Close(ctx)
+	m, err := rt.Instantiate(ctx, module(0x10, 0)) // call 0
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := m.ExportedFunction("run").Call(ctx)
+		runtime.ReadMemStats(&after)
+		if err == nil || !strings.Contains(err.Error(), "stack overflow") {
+			t.Fatal(err)
+		}
+		if n := (after.TotalAlloc - before.TotalAlloc) >> 20; n > 16 { // every size it grew through
+			t.Fatalf("took %d MB", n)
+		}
 	}
 }
